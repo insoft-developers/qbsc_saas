@@ -269,7 +269,7 @@
                         <label for="jenis_pembayaran" class="form-label">Metode Pembayaran</label>
                         <select id="jenis_pembayaran" name="jenis_pembayaran" class="form-control">
                             <option value="">Pilih Metode Pembayaran</option>
-                            <option value="1">Bank-VA-Wallet-QRIS-dan lain lain</option>
+                            <!-- <option value="1">Bank-VA-Wallet-QRIS-dan lain lain</option> -->
                             <option value="2">Transfer Manual</option>
                         </select>
                     </div>
