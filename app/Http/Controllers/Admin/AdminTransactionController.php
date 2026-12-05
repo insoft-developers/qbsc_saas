@@ -116,26 +116,19 @@ class AdminTransactionController extends Controller
         $input['payment_date'] = $request->payment_date . ' ' . date('H:i:s');
 
         $beli = Pembelian::create($input);
+
+
         $pembelian_id = $beli->id;
 
-        $pembelian = Pembelian::find($pembelian_id);
-        if ($pembelian && $input['payment_status'] == 'PAID') {
-            $paket = PaketLangganan::find($pembelian->paket_id);
-            $expired_date = null;
-            if ($paket->periode == 1) {
-                $expired_date = Carbon::now()->addMonth()->format('Y-m-d');
-            } elseif ($paket->periode == 2) {
-                $expired_date = Carbon::now()->addYear()->format('Y-m-d');
-            }
+        if ($beli->payment_status == 'PAID') {
 
-            $company = Company::find($pembelian->comid);
-            $active_id = $company->paket_id;
-            $company->paket_id = $pembelian->paket_id;
-            $company->expired_date = $expired_date;
-            $company->is_active = 1;
-            $company->save();
+            $beli->payment_date = $request->payment_date
+                ? $request->payment_date . ' ' . date('H:i:s')
+                : Carbon::now();
 
-            $this->setting_feature($active_id, $pembelian->paket_id, $pembelian->comid);
+            $beli->save();
+
+            $this->activate_purchase($beli);
         }
 
         return response()->json([
@@ -165,39 +158,35 @@ class AdminTransactionController extends Controller
     /**
      * Remove the specified resource from storage.
      */
-    public function destroy(string $id) {
+    public function destroy(string $id)
+    {
         return Pembelian::destroy($id);
     }
 
     public function paid(Request $request)
     {
-        $input = $request->all();
-        $pembelian = Pembelian::find($input['id']);
-        $input['payment_with'] = 'Admin Payment';
-        $pakets = PaketLangganan::find($pembelian->paket_id);
-        $input['payment_amount'] = $pakets->harga;
-        $input['payment_date'] = date('Y-m-d H:i:s');
-        $input['payment_status'] = 'PAID';
-        $input['reference'] = time().'';
+        $pembelian = Pembelian::findOrFail($request->id);
 
-        $pembelian->update($input);
-
-        $paket = PaketLangganan::find($pembelian->paket_id);
-        $expired_date = null;
-        if ($paket->periode == 1) {
-            $expired_date = Carbon::now()->addMonth()->format('Y-m-d');
-        } elseif ($paket->periode == 2) {
-            $expired_date = Carbon::now()->addYear()->format('Y-m-d');
+        // Jangan memproses pembayaran yang sudah PAID lagi
+        // agar masa aktif tidak bertambah dua kali.
+        if ($pembelian->payment_status == 'PAID') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Transaksi sudah dibayar sebelumnya.',
+            ], 422);
         }
 
-        $company = Company::find($pembelian->comid);
-        $active_id = $company->paket_id;
-        $company->paket_id = $pembelian->paket_id;
-        $company->expired_date = $expired_date;
-        $company->is_active = 1;
-        $company->save();
+        $paket = PaketLangganan::findOrFail($pembelian->paket_id);
 
-        $this->setting_feature($active_id, $pembelian->paket_id, $pembelian->comid);
+        $pembelian->payment_with = 'Admin Payment';
+        $pembelian->payment_amount = $paket->harga;
+        $pembelian->payment_date = Carbon::now();
+        $pembelian->payment_status = 'PAID';
+        $pembelian->reference = time() . '';
+        $pembelian->save();
+
+        // Hitung dan simpan expired_at serta expired_date
+        $this->activate_purchase($pembelian);
 
         return response()->json([
             'success' => true,
@@ -207,52 +196,129 @@ class AdminTransactionController extends Controller
 
     protected function setting_feature($active_id, $new_id, $comid)
     {
-        if ($active_id === $new_id) {
-        } else {
-            $paket_lama = PaketLangganan::find($active_id);
-            $paket_baru = PaketLangganan::find($new_id);
+        // Ambil data paket lama (bisa null jika perusahaan belum memiliki paket)
+        $paket_lama = $active_id
+            ? PaketLangganan::find($active_id)
+            : null;
 
-            $jumlah_satpam_lama = $paket_lama->jumlah_satpam;
-            $jumlah_satpam_baru = $paket_baru->jumlah_satpam;
+        // Paket baru wajib ditemukan
+        $paket_baru = PaketLangganan::findOrFail($new_id);
 
-            $jumlah_lokasi_lama = $paket_lama->jumlah_lokasi;
-            $jumlah_lokasi_baru = $paket_baru->jumlah_lokasi;
-
-            $jumlah_user_lama = $paket_lama->jumlah_user_admin;
-            $jumlah_user_baru = $paket_baru->jumlah_user_admin;
-
-            $jumlah_farm_lama = $paket_lama->jumlah_farm;
-            $jumlah_farm_baru = $paket_baru->jumlah_farm;
-
-            if ($jumlah_satpam_baru < $jumlah_satpam_lama) {
-                Satpam::where('comid', $comid)->update([
-                    'is_active' => 0,
-                ]);
-            }
-
-            if ($jumlah_lokasi_baru < $jumlah_lokasi_lama) {
-                Lokasi::where('comid', $comid)->update([
-                    'is_active' => 0,
-                ]);
-            }
-
-            if ($jumlah_user_baru < $jumlah_user_lama) {
-                User::where('company_id', $comid)
-                    ->where('level', 'user')
-                    ->update([
-                        'is_active' => 0,
-                    ]);
-            }
-
-            if ($jumlah_farm_baru < $jumlah_farm_lama) {
-                Kandang::where('comid', $comid)->update(['is_active' => 0]);
-            }
-
-            if ($paket_baru->is_user_area !== 1) {
-                User::where('company_id', $comid)->update([
-                    'is_area' => 0,
-                ]);
-            }
+        // Jika paket lama dan baru sama, tidak perlu update fitur
+        if ($active_id !== null && (int) $active_id === (int) $new_id) {
+            return;
         }
+
+        // Nilai fitur paket lama
+        $jumlah_satpam_lama = $paket_lama->jumlah_satpam ?? 0;
+        $jumlah_lokasi_lama = $paket_lama->jumlah_lokasi ?? 0;
+        $jumlah_user_lama = $paket_lama->jumlah_user_admin ?? 0;
+        $jumlah_farm_lama = $paket_lama->jumlah_farm ?? 0;
+
+        // Nilai fitur paket baru
+        $jumlah_satpam_baru = $paket_baru->jumlah_satpam ?? 0;
+        $jumlah_lokasi_baru = $paket_baru->jumlah_lokasi ?? 0;
+        $jumlah_user_baru = $paket_baru->jumlah_user_admin ?? 0;
+        $jumlah_farm_baru = $paket_baru->jumlah_farm ?? 0;
+
+        // Ambil data company
+        $company = Company::findOrFail($comid);
+
+        /*
+     * Update batas jumlah satpam
+     */
+        if ($jumlah_satpam_baru > $jumlah_satpam_lama) {
+            // Paket baru memberikan tambahan kapasitas
+            $company->jumlah_satpam = $jumlah_satpam_baru;
+        } elseif ($jumlah_satpam_baru < $jumlah_satpam_lama) {
+            // Jika kapasitas paket baru lebih kecil
+            $company->jumlah_satpam = $jumlah_satpam_baru;
+        }
+
+        /*
+     * Update batas jumlah lokasi
+     */
+        if ($jumlah_lokasi_baru != $jumlah_lokasi_lama) {
+            $company->jumlah_lokasi = $jumlah_lokasi_baru;
+        }
+
+        /*
+     * Update batas jumlah user admin
+     */
+        if ($jumlah_user_baru != $jumlah_user_lama) {
+            $company->jumlah_user_admin = $jumlah_user_baru;
+        }
+
+        /*
+     * Update batas jumlah farm
+     */
+        if ($jumlah_farm_baru != $jumlah_farm_lama) {
+            $company->jumlah_farm = $jumlah_farm_baru;
+        }
+
+        $company->save();
+    }
+
+
+    protected function activate_purchase(Pembelian $pembelian)
+    {
+        $paket = PaketLangganan::findOrFail($pembelian->paket_id);
+        $company = Company::findOrFail($pembelian->comid);
+
+        // Paket perusahaan saat ini
+        $active_id = $company->paket_id;
+
+        // Paket gratis ID 13 dan 14, atau belum memiliki paket
+        $isFreeOrNull = is_null($active_id) ||
+            in_array((int) $active_id, [13, 14], true);
+
+        $today = Carbon::today();
+
+        $currentExpired = $company->expired_date
+            ? Carbon::parse($company->expired_date)->startOfDay()
+            : null;
+
+        // Tentukan tanggal dasar perhitungan
+        if (
+            $isFreeOrNull ||
+            !$currentExpired ||
+            $currentExpired->lt($today)
+        ) {
+            // Pembelian pertama, paket gratis, atau sudah expired
+            $baseDate = $today;
+        } else {
+            // Paket berbayar masih aktif, gunakan expired lama
+            $baseDate = $currentExpired;
+        }
+
+        // Hitung expired sesuai periode paket baru
+        if ($paket->periode == 1) {
+            $expiredDate = $baseDate->copy()
+                ->addMonthNoOverflow();
+        } elseif ($paket->periode == 2) {
+            $expiredDate = $baseDate->copy()
+                ->addYearNoOverflow();
+        } else {
+            throw new \Exception('Periode paket tidak valid');
+        }
+
+        $expiredDate = $expiredDate->format('Y-m-d');
+
+        // Simpan tanggal expired ke transaksi pembelian
+        $pembelian->expired_at = $expiredDate;
+        $pembelian->save();
+
+        // Simpan tanggal expired ke perusahaan
+        $company->paket_id = $pembelian->paket_id;
+        $company->expired_date = $expiredDate;
+        $company->is_active = 1;
+        $company->save();
+
+        // Sesuaikan fitur paket
+        $this->setting_feature(
+            $active_id,
+            $pembelian->paket_id,
+            $pembelian->comid
+        );
     }
 }
