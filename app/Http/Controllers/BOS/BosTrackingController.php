@@ -64,7 +64,16 @@ class BosTrackingController extends Controller
             ->get();
 
         foreach ($suhu as $sh) {
-            $this->pushRow($row_data, $sh->tanggal . ' ' . $sh->jam, $sh->satpam->name ?? '', 'Cek Suhu ' . ($sh->kandang->name ?? ''), $sh->latitude, $sh->longitude);
+            // $this->pushRow($row_data, $sh->tanggal . ' ' . $sh->jam, $sh->satpam->name ?? '', 'Cek Suhu ' . ($sh->kandang->name ?? ''), $sh->latitude, $sh->longitude);
+
+            $this->pushRow(
+                $row_data,
+                $this->gabungkanTanggalJam($sh->tanggal, $sh->jam),
+                $sh->satpam->name ?? '',
+                'Cek Suhu ' . ($sh->kandang->name ?? ''),
+                $sh->latitude,
+                $sh->longitude
+            );
         }
 
         // ================= KIPAS =================
@@ -75,7 +84,16 @@ class BosTrackingController extends Controller
             ->get();
 
         foreach ($kipas as $kp) {
-            $this->pushRow($row_data, $kp->tanggal . ' ' . $kp->jam, $kp->satpam->name ?? '', 'Cek Kipas ' . ($kp->kandang->name ?? ''), $kp->latitude, $kp->longitude);
+            // $this->pushRow($row_data, $kp->tanggal . ' ' . $kp->jam, $kp->satpam->name ?? '', 'Cek Kipas ' . ($kp->kandang->name ?? ''), $kp->latitude, $kp->longitude);
+
+            $this->pushRow(
+                $row_data,
+                $this->gabungkanTanggalJam($kp->tanggal, $kp->jam),
+                $kp->satpam->name ?? '',
+                'Cek Kipas ' . ($kp->kandang->name ?? ''),
+                $kp->latitude,
+                $kp->longitude
+            );
         }
 
         // ================= ALARM =================
@@ -86,7 +104,16 @@ class BosTrackingController extends Controller
             ->get();
 
         foreach ($alarm as $al) {
-            $this->pushRow($row_data, $al->tanggal . ' ' . $al->jam, $al->satpam->name ?? '', 'Cek Alarm ' . ($al->kandang->name ?? ''), $al->latitude, $al->longitude);
+            // $this->pushRow($row_data, $al->tanggal . ' ' . $al->jam, $al->satpam->name ?? '', 'Cek Alarm ' . ($al->kandang->name ?? ''), $al->latitude, $al->longitude);
+
+            $this->pushRow(
+                $row_data,
+                $this->gabungkanTanggalJam($al->tanggal, $al->jam),
+                $al->satpam->name ?? '',
+                'Cek Alarm ' . ($al->kandang->name ?? ''),
+                $al->latitude,
+                $al->longitude
+            );
         }
 
         // ================= LAMPU =================
@@ -97,7 +124,16 @@ class BosTrackingController extends Controller
             ->get();
 
         foreach ($lampu as $lp) {
-            $this->pushRow($row_data, $lp->tanggal . ' ' . $lp->jam, $lp->satpam->name ?? '', 'Cek Lampu ' . ($lp->kandang->name ?? ''), $lp->latitude, $lp->longitude);
+            // $this->pushRow($row_data, $lp->tanggal . ' ' . $lp->jam, $lp->satpam->name ?? '', 'Cek Lampu ' . ($lp->kandang->name ?? ''), $lp->latitude, $lp->longitude);
+
+            $this->pushRow(
+                $row_data,
+                $this->gabungkanTanggalJam($lp->tanggal, $lp->jam),
+                $lp->satpam->name ?? '',
+                'Cek Lampu ' . ($lp->kandang->name ?? ''),
+                $lp->latitude,
+                $lp->longitude
+            );
         }
 
         // ================= PATROLI =================
@@ -107,8 +143,19 @@ class BosTrackingController extends Controller
             ->orderByRaw('TIMESTAMP(tanggal, jam)')
             ->get();
 
+
+
         foreach ($patroli as $pt) {
-            $this->pushRow($row_data, $pt->tanggal . ' ' . $pt->jam, $pt->satpam->name ?? '', 'Patroli ' . ($pt->lokasi->nama_lokasi ?? ''), $pt->latitude, $pt->longitude);
+            // $this->pushRow($row_data, $pt->tanggal . ' ' . $pt->jam, $pt->satpam->name ?? '', 'Patroli ' . ($pt->lokasi->nama_lokasi ?? ''), $pt->latitude, $pt->longitude);
+
+            $this->pushRow(
+                $row_data,
+                $this->gabungkanTanggalJam($pt->tanggal, $pt->jam),
+                $pt->satpam->name ?? '',
+                'Patroli ' . ($pt->lokasi->nama_lokasi ?? ''),
+                $pt->latitude,
+                $pt->longitude
+            );
         }
 
         $satcol = SatpamLocation::where('satpam_id', $satpamId)
@@ -133,7 +180,14 @@ class BosTrackingController extends Controller
         );
 
         // ================= SORT =================
-        $row_data = collect($row_data)->sortBy(fn($i) => Carbon::parse($i['tanggal']))->values()->toArray();
+        // $row_data = collect($row_data)->sortBy(fn($i) => Carbon::parse($i['tanggal']))->values()->toArray();
+
+        $row_data = collect($row_data)
+            ->sortBy(function ($i) {
+                return Carbon::parse($i['tanggal'])->timestamp;
+            })
+            ->values()
+            ->toArray();
 
         // return $row_data;
         return response()->json([
@@ -167,7 +221,7 @@ class BosTrackingController extends Controller
         // ==========================================
         // SEMUA SATPAM AKTIF
         // ==========================================
-       
+
         $satpams = Satpam::query()
             ->select([
                 'id',
@@ -231,5 +285,14 @@ class BosTrackingController extends Controller
             'success' => true,
             'data' => $data,
         ]);
+    }
+
+    private function gabungkanTanggalJam($tanggal, $jam)
+    {
+        $tgl = Carbon::parse($tanggal)->format('Y-m-d');
+        $waktu = Carbon::parse($jam)->format('H:i:s');
+
+        return Carbon::parse($tgl . ' ' . $waktu)
+            ->toDateTimeString();
     }
 }
