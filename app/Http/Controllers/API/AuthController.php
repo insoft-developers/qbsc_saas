@@ -8,6 +8,7 @@ use App\Models\PaketLangganan;
 use App\Models\QbscSetting;
 use App\Models\RunningText;
 use App\Models\Satpam;
+use App\Models\User;
 use App\Traits\ApiAuthTrait;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -69,29 +70,20 @@ class AuthController extends Controller
      */
     public function checkPaket(Request $request)
     {
-        $satpam = $this->apiSatpam();
+        // Ambil user yang terautentikasi melalui Sanctum
+        $authUser = auth('sanctum')->user();
 
-        if ($satpam) {
-            // Jika login sebagai Satpam, ambil comid dari token
-            $comid = $satpam->comid;
+        if (!$authUser) {
+            return $this->apiUnauthorized();
+        }
+
+        // Identifikasi jenis akun
+        if ($authUser instanceof \App\Models\Satpam) {
+            $comid = $authUser->comid;
+        } elseif ($authUser instanceof User) {
+            $comid = $authUser->company_id;
         } else {
-            // Jika login sebagai BOS (User), ambil comid dari Flutter
-            $user = $request->user();
-
-            if (!$user) {
-                return $this->apiUnauthorized();
-            }
-
-            $request->validate([
-                'comid' => 'required|integer',
-            ]);
-
-            $comid = $request->comid;
-
-            // Pastikan perusahaan tersebut milik User BOS
-            if ((int) $user->comid !== (int) $comid) {
-                return $this->apiUnauthorized();
-            }
+            return $this->apiUnauthorized();
         }
 
         if (!$comid) {
