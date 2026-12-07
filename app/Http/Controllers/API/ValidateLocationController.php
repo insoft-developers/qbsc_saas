@@ -9,70 +9,73 @@ use App\Models\Lokasi;
 use App\Models\Satpam;
 use App\Models\SatpamLocation;
 use App\Traits\CommonTrait;
+use App\Traits\ApiAuthTrait;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 
 class ValidateLocationController extends Controller
 {
-    use CommonTrait;
+    use CommonTrait, ApiAuthTrait;
+
     public function testing()
     {
-        $clockIn = '21:13:40';
-        $comid = 1;
-        $data = $this->shiftDetection($clockIn, $comid);
-
-        $shift_id = $data['id'] ?? null;
-        $nama_shift = $data['name'] ?? null;
-        $jam_masuk_shift = $data['jam_masuk'] ?? null;
-        $jam_pulang_shift = $data['jam_pulang'] ?? null;
-
-        Absensi::create(['tanggal' => date('Y-m-d'), 'satpam_id' => 1, 'latitude' => 0.2, 'longitude' => 0.2, 'jam_masuk' => date('Y-m-d H:i:s'), 'shift_id' => $shift_id, 'shift_name' => $nama_shift, 'jam_setting_masuk' => $jam_masuk_shift, 'jam_setting_pulang' => $jam_pulang_shift, 'status' => 1, 'description' => 'Absensi Berhasil', 'comid' => 1]);
-
+        // Endpoint testing sebaiknya tidak digunakan di produksi.
         return response()->json([
-            'id' => $shift_id,
-            'nama' => $nama_shift,
-            'masuk' => $jam_masuk_shift,
-            'pulang' => $jam_pulang_shift,
-        ]);
+            'success' => false,
+            'message' => 'Endpoint testing tidak tersedia.',
+        ], 403);
     }
 
     public function updateCoordinates(Request $request)
     {
-        $request->validate([
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'nama_lokasi' => 'required',
-            'comid' => 'required',
             'qrcode' => 'required',
-            'lat' => 'required',
-            'lng' => 'required',
+            'lat' => 'required|numeric',
+            'lng' => 'required|numeric',
         ]);
 
-        $data = Lokasi::where('qrcode', $request->qrcode)->where('comid', $request->comid)->first();
+        $data = Lokasi::where('qrcode', $validated['qrcode'])
+            ->where('comid', $satpam->comid)
+            ->first();
 
         if ($data) {
-            $data->nama_lokasi = $request->nama_lokasi;
-            $data->latitude = $request->lat;
-            $data->longitude = $request->lng;
+            $data->nama_lokasi = $validated['nama_lokasi'];
+            $data->latitude = $validated['lat'];
+            $data->longitude = $validated['lng'];
             $data->updated_at = Carbon::now();
             $data->save();
+
             return response()->json([
                 'success' => true,
                 'message' => 'Upload Coordinat Berhasil',
             ]);
-        } else {
-            return response()->json([
-                'success' => false,
-                'message' => 'Data tidak ditemukan',
-            ]);
         }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Data tidak ditemukan',
+        ]);
     }
 
     public function getDataLocation(Request $request)
     {
-        $request->validate([
-            'comid' => 'required',
-        ]);
+        $satpam = $this->apiSatpam();
 
-        $data = Lokasi::where('comid', $request->comid)->where('is_active', 1)->get();
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $data = Lokasi::where('comid', $satpam->comid)
+            ->where('is_active', 1)
+            ->get();
+
         return response()->json([
             'success' => true,
             'data' => $data,
@@ -81,93 +84,112 @@ class ValidateLocationController extends Controller
 
     public function locationData(Request $request)
     {
-        $request->validate([
-            'satpam_id' => 'required',
-        ]);
+        $satpam = $this->apiSatpam();
 
-        $satpam = Satpam::find($request->satpam_id);
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
 
-        $data = AbsenLocation::where('comid', $satpam->comid)->first();
+        $data = AbsenLocation::where('comid', $satpam->comid)
+            ->first();
+
         if ($data) {
             return response()->json([
                 'success' => true,
                 'data' => $data,
             ]);
-        } else {
-            return response()->json([
-                'success' => false,
-                'message' => 'Lokasi Absen tidak ditemukan!',
-            ]);
         }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Lokasi Absen tidak ditemukan!',
+        ]);
     }
 
+    public function updateLastPosition(Request $request)
+    {
+        $satpam = $this->apiSatpam();
 
-    public function updateLastPosition(Request $request) {
-        $request->validate([
-            'uuid' => 'required|unique:satpam_locations,uuid',
-            'satpam_id' => 'required',
-            'latitude' => 'required',
-            'longitude' => 'required',
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
+            'uuid' => 'required|uuid|unique:satpam_locations,uuid',
+            'latitude' => 'required|numeric',
+            'longitude' => 'required|numeric',
             'accuracy' => 'required|numeric|min:0|max:50',
         ]);
 
-
-        $satpam = Satpam::find($request->satpam_id);
-
-        $satpam->last_latitude = $request->latitude;
-        $satpam->last_longitude = $request->longitude;
+        $satpam->last_latitude = $validated['latitude'];
+        $satpam->last_longitude = $validated['longitude'];
         $satpam->last_seen_at = now();
         $satpam->save();
-        // 🔹 Simpan history perjalanan
+
+        // Simpan history perjalanan
         SatpamLocation::create([
-            'uuid' => $request->uuid,
+            'uuid' => $validated['uuid'],
             'satpam_id' => $satpam->id,
-            'latitude' => $request->latitude,
-            'longitude' => $request->longitude,
-            'accuracy' => $request->accuracy,
+            'latitude' => $validated['latitude'],
+            'longitude' => $validated['longitude'],
+            'accuracy' => $validated['accuracy'],
             'recorded_at' => now(),
         ]);
 
-        return response()->json(['success' => true]);
+        return response()->json([
+            'success' => true,
+        ]);
     }
-
 
     public function updateSatpamLocation(Request $request)
     {
-        $request->validate([
-            'uuid' => 'required|unique:satpam_locations,uuid',
-            'satpam_id' => 'required',
-            'latitude' => 'required',
-            'longitude' => 'required',
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
+            'uuid' => 'required|uuid|unique:satpam_locations,uuid',
+            'latitude' => 'required|numeric',
+            'longitude' => 'required|numeric',
             'accuracy' => 'required|numeric|min:0|max:50',
         ]);
 
-        $satpam = Satpam::find($request->satpam_id);
-
         SatpamLocation::create([
-            'uuid' => $request->uuid,
+            'uuid' => $validated['uuid'],
             'satpam_id' => $satpam->id,
-            'latitude' => $request->latitude,
-            'longitude' => $request->longitude,
-            'accuracy' => $request->accuracy,
+            'latitude' => $validated['latitude'],
+            'longitude' => $validated['longitude'],
+            'accuracy' => $validated['accuracy'],
             'recorded_at' => now(),
         ]);
 
-        return response()->json(['success' => true]);
+        return response()->json([
+            'success' => true,
+        ]);
     }
 
     public function kinerja(Request $request)
     {
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
         $bulan = date('m');
         $tahun = date('Y');
-        $comid = $request->comid;
+        $comid = $satpam->comid;
 
         $satpams = Satpam::with([
             'absensi' => function ($q) use ($bulan, $tahun) {
-                $q->whereMonth('tanggal', $bulan)->whereYear('tanggal', $tahun);
+                $q->whereMonth('tanggal', $bulan)
+                    ->whereYear('tanggal', $tahun);
             },
             'patroli' => function ($q) use ($bulan, $tahun) {
-                $q->whereMonth('tanggal', $bulan)->whereYear('tanggal', $tahun);
+                $q->whereMonth('tanggal', $bulan)
+                    ->whereYear('tanggal', $tahun);
             },
             'company:id,company_name',
         ])
@@ -176,11 +198,13 @@ class ValidateLocationController extends Controller
             ->get();
 
         $data = $satpams->map(function ($row) {
-            // ===== HADIR =====
+
+            // HADIR
             $hadir = $row->absensi->where('status', 2);
 
-            // ===== TERLAMBAT =====
+            // TERLAMBAT
             $totalTerlambat = 0;
+
             foreach ($hadir as $abs) {
                 if (strpos($abs->catatan_masuk, 'terlambat') !== false) {
                     preg_match('/\d+/', $abs->catatan_masuk, $m);
@@ -188,8 +212,9 @@ class ValidateLocationController extends Controller
                 }
             }
 
-            // ===== PULANG CEPAT =====
+            // PULANG CEPAT
             $totalCepatPulang = 0;
+
             foreach ($hadir as $abs) {
                 if (strpos($abs->catatan_keluar, 'pulang lebih cepat') !== false) {
                     preg_match('/\d+/', $abs->catatan_keluar, $m);
@@ -197,9 +222,10 @@ class ValidateLocationController extends Controller
                 }
             }
 
-            // ===== PATROLI DI LUAR JADWAL =====
+            // PATROLI DI LUAR JADWAL
             $patroliDiluar = $row->patroli
                 ->filter(function ($p) {
+
                     if (empty($p->jam_awal_patroli) || empty($p->jam_akhir_patroli)) {
                         return true;
                     }
@@ -216,10 +242,16 @@ class ValidateLocationController extends Controller
                 'satpam_id' => $row->id,
                 'nama' => $row->name,
                 'jabatan' => $row->is_danru ? 'Danru' : 'Anggota',
-                'foto' => $row->face_photo_path ? asset('storage/' . $row->face_photo_path) : null,
+                'foto' => $row->face_photo_path
+                    ? asset('storage/' . $row->face_photo_path)
+                    : null,
 
                 'hadir' => $hadir->count(),
-                'tepat_waktu' => $hadir->where('is_terlambat', 0)->where('is_pulang_cepat', 0)->count(),
+
+                'tepat_waktu' => $hadir
+                    ->where('is_terlambat', 0)
+                    ->where('is_pulang_cepat', 0)
+                    ->count(),
 
                 'terlambat' => [
                     'jumlah' => $hadir->where('is_terlambat', 1)->count(),

@@ -5,45 +5,72 @@ namespace App\Http\Controllers\API;
 use App\Http\Controllers\Controller;
 use App\Models\Company;
 use App\Models\Tamu;
+use App\Traits\ApiAuthTrait;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Log;
 use Intervention\Image\Drivers\Gd\Driver;
 use Intervention\Image\ImageManager;
 
-
 class TamuController extends Controller
 {
+    use ApiAuthTrait;
+
+    /**
+     * Cek QR Tamu
+     */
     public function checkQrTamu(Request $request)
     {
-        $input = $request->all();
+        $satpam = $this->apiSatpam();
 
-        $data = Tamu::where('uuid', $input['qrcode'])->where('comid', $input['comid'])->where('is_status', '<', 3)->first();
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
+            'qrcode' => 'required|string',
+        ]);
+
+        $data = Tamu::where('uuid', $validated['qrcode'])
+            ->where('comid', $satpam->comid)
+            ->where('is_status', '<', 3)
+            ->first();
+
         if ($data) {
             return response()->json([
                 'success' => true,
                 'message' => 'Berhasil',
                 'data' => $data,
             ]);
-        } else {
-            return response()->json([
-                'success' => false,
-                'message' => 'Data tidak ditemukan',
-                'data' => [],
-            ]);
         }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Data tidak ditemukan',
+            'data' => [],
+        ]);
     }
 
+    /**
+     * Simpan data tamu masuk / keluar
+     */
     public function saveDataTamu(Request $request)
     {
-        $input = $request->all();
+        $satpam = $this->apiSatpam();
 
-        $is_masuk = $input['masuk'];
-        $id = $input['id'];
-        $satpam_id = $input['satpam_id'];
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
 
-        $tamu = Tamu::find($id);
+        $validated = $request->validate([
+            'id' => 'required|integer',
+            'masuk' => 'required|in:masuk,pulang',
+        ]);
+
+        $tamu = Tamu::where('id', $validated['id'])
+            ->where('comid', $satpam->comid)
+            ->first();
 
         if (!$tamu) {
             return response()->json([
@@ -53,15 +80,14 @@ class TamuController extends Controller
         }
 
         $timezone = $tamu->company?->timezone ?? 'Asia/Jakarta';
-
         $now = Carbon::now($timezone);
 
-        if ($is_masuk == 'masuk') {
-            $tamu->satpam_id = $satpam_id;
+        if ($validated['masuk'] == 'masuk') {
+            $tamu->satpam_id = $satpam->id;
             $tamu->is_status = 2;
             $tamu->arrive_at = $now->format('Y-m-d H:i:s');
         } else {
-            $tamu->satpam_id_pulang = $satpam_id;
+            $tamu->satpam_id_pulang = $satpam->id;
             $tamu->is_status = 3;
             $tamu->leave_at = $now->format('Y-m-d H:i:s');
         }
@@ -74,11 +100,17 @@ class TamuController extends Controller
         ]);
     }
 
-
-
+    /**
+     * Tambah data tamu
+     */
     public function tambahDataTamu(Request $request)
     {
-        $input = $request->all();
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
         $validated = $request->validate([
             'nama_tamu' => 'required|string|max:100',
             'jumlah_tamu' => 'required',
@@ -87,77 +119,96 @@ class TamuController extends Controller
             'foto' => 'nullable|image|mimes:jpg,jpeg,png',
         ]);
 
-        // Simpan foto ke storage
         $path = null;
-
-        // if ($request->hasFile('foto')) {
-        //     $path = $request->file('foto')->store('tamu', 'public');
-        // }
 
         if ($request->hasFile('foto')) {
             $file = $request->file('foto');
 
-            // Gunakan Intervention Image
             $manager = new ImageManager(new Driver());
             $image = $manager->read($file->getRealPath());
 
-            // Resize otomatis jika terlalu besar
             if ($image->width() > 1280) {
                 $image->scale(width: 1280);
             }
 
-            // Tentukan folder penyimpanan
             $folder = storage_path('app/public/tamu');
+
             if (!file_exists($folder)) {
                 mkdir($folder, 0755, true);
             }
 
-            // Buat nama unik
             $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
             $savePath = $folder . '/' . $filename;
 
-            // Simpan langsung (sekali saja)
-            $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
+            $image->save($savePath, 80);
 
-            // Simpan path relatif ke database
             $path = 'tamu/' . $filename;
         }
 
-        // Simpan ke database
-        $input['foto'] = $path;
-        $input['uuid'] = Str::uuid();
-        $input['is_status'] = 2;
-        $input['created_by'] = -1;
-
-        $timezone = Company::where('id', $input['comid'])
+        $timezone = Company::where('id', $satpam->comid)
             ->value('timezone') ?? 'Asia/Jakarta';
 
         $now = Carbon::now($timezone);
 
-        $input['arrive_at'] = $now->format('Y-m-d H:i:s');
-        Tamu::create($input);
+        Tamu::create([
+            'nama_tamu' => $validated['nama_tamu'],
+            'jumlah_tamu' => $validated['jumlah_tamu'],
+            'tujuan' => $validated['tujuan'],
+            'whatsapp' => $validated['whatsapp'] ?? null,
+            'foto' => $path,
+            'uuid' => Str::uuid(),
+            'is_status' => 2,
+            'created_by' => -1,
+            'comid' => $satpam->comid,
+            'satpam_id' => $satpam->id,
+            'arrive_at' => $now->format('Y-m-d H:i:s'),
+        ]);
+
         return response()->json([
             'success' => true,
             'message' => 'Data berhasil disimpan.',
         ]);
     }
 
+    /**
+     * Daftar tamu
+     */
     public function getListTamu(Request $request)
     {
-        $input = $request->all();
+        $satpam = $this->apiSatpam();
 
-        $data = Tamu::where('comid', $input['comid'])->orderBy('id', 'desc')->get();
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $data = Tamu::where('comid', $satpam->comid)
+            ->orderBy('id', 'desc')
+            ->get();
+
         return response()->json([
             'success' => true,
             'data' => $data,
         ]);
     }
 
+    /**
+     * Tandai tamu pulang
+     */
     public function updateStatusTamu(Request $request)
     {
-        $input = $request->all();
+        $satpam = $this->apiSatpam();
 
-        $data = Tamu::find($input['id']);
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
+            'id' => 'required|integer',
+        ]);
+
+        $data = Tamu::where('id', $validated['id'])
+            ->where('comid', $satpam->comid)
+            ->first();
 
         if (!$data) {
             return response()->json([
@@ -167,10 +218,9 @@ class TamuController extends Controller
         }
 
         $timezone = $data->company?->timezone ?? 'Asia/Jakarta';
-
         $now = Carbon::now($timezone);
 
-        $data->satpam_id_pulang = $input['satpam_id'];
+        $data->satpam_id_pulang = $satpam->id;
         $data->leave_at = $now->format('Y-m-d H:i:s');
         $data->is_status = 3;
 

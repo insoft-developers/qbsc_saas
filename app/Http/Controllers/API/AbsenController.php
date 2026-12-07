@@ -7,14 +7,19 @@ use App\Models\AbsenLocation;
 use App\Models\Absensi;
 use App\Models\JamShift;
 use App\Models\Satpam;
+use App\Traits\ApiAuthTrait;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Intervention\Image\Drivers\Gd\Driver;
 use Intervention\Image\ImageManager;
+use Illuminate\Support\Facades\Log;
 
 class AbsenController extends Controller
 {
+
+    use ApiAuthTrait;
+
     public function verifyFace(Request $request)
     {
         $face_url = config('services.face_api.url');
@@ -316,18 +321,13 @@ class AbsenController extends Controller
 
     public function absenActive(Request $request)
     {
-        $input = $request->all();
-
-        $satpam = Satpam::find($input['satpam_id']);
+        $satpam = $this->apiSatpam();
 
         if (!$satpam) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Satpam tidak ditemukan.',
-            ], 404);
+            return $this->apiUnauthorized();
         }
 
-        $data = Absensi::where('satpam_id', $input['satpam_id'])
+        $data = Absensi::where('satpam_id', $satpam->id)
             ->orderBy('id', 'desc')
             ->first();
 
@@ -338,9 +338,7 @@ class AbsenController extends Controller
             ]);
         }
 
-        // Gunakan timezone perusahaan
         $timezone = $satpam->company?->timezone ?? 'Asia/Jakarta';
-
         $now = Carbon::now($timezone);
 
         return response()->json([
@@ -356,20 +354,41 @@ class AbsenController extends Controller
 
     public function getDataShift(Request $request)
     {
-        $input = $request->all();
-        $data = JamShift::where('comid', $input['comid'])->get();
+        $comid = $this->apiComid();
+
+        if (!$comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $data = JamShift::where('comid', $comid)->get();
+
         return response()->json([
             'success' => true,
             'data' => $data,
         ]);
     }
+
+
 
     public function laporan_absensi(Request $request)
     {
-        $limit = (int) $request->query('limit', 20);
+        $satpam = $this->apiSatpam();
 
-        $query = Absensi::with(['satpam:id,name', 'company:id,company_name'])->where('satpam_id', $request->satpam_id);
-        $data = $query->orderBy('jam_masuk', 'desc')->paginate($limit);
+        if (!$satpam) {
+            return $this->apiUnauthorized();
+        }
+
+        $limit = (int) $request->query('limit', 20);
+        $limit = max(1, min($limit, 100));
+
+        $data = Absensi::with([
+            'satpam:id,name',
+            'company:id,company_name'
+        ])
+            ->where('satpam_id', $satpam->id)
+            ->where('comid', $satpam->comid)
+            ->orderBy('jam_masuk', 'desc')
+            ->paginate($limit);
 
         return response()->json([
             'success' => true,
@@ -377,28 +396,40 @@ class AbsenController extends Controller
         ]);
     }
 
+
+
     public function update_pos_satpam(Request $request)
     {
-        $validated = $request->validate([
-            'comid' => 'required',
-            'latitude' => 'required',
-            'longitude' => 'required',
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $request->validate([
+            'latitude' => 'required|numeric|between:-90,90',
+            'longitude' => 'required|numeric|between:-180,180',
         ]);
 
         try {
-            AbsenLocation::where('comid', $request->comid)->update([
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-            ]);
+            $updated = AbsenLocation::where('comid', $satpam->comid)
+                ->update([
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                ]);
+
             return response()->json([
                 'success' => true,
                 'message' => 'Update lokasi Pos Absen Berhasil',
+                'updated' => $updated,
             ]);
         } catch (\Throwable $th) {
+            Log::error('Update Pos Absen gagal: ' . $th->getMessage());
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
 }

@@ -24,33 +24,45 @@ use Intervention\Image\Drivers\Gd\Driver;
 use Intervention\Image\ImageManager;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Str;
+use App\Traits\ApiAuthTrait;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Database\QueryException;
 
 class PatroliController extends Controller
 {
+    use ApiAuthTrait;
 
     public function sendPatrolitoServer(Request $request)
     {
-        $request->validate([
+        // Identitas Satpam harus berasal dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'id' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'location_id' => 'required',
+            'location_id' => 'required|integer',
             'location_code' => 'required',
-            'satpam_id' => 'required',
             'latitude' => 'required',
             'longitude' => 'required',
             'note' => 'nullable|string',
-            'comid' => 'required',
             'photo' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
             'jam_awal_patroli' => 'nullable',
-            'jam_akhir_patroli' => 'nullable'
+            'jam_akhir_patroli' => 'nullable',
         ]);
 
         $photoPath = null;
 
         try {
-            // Cek UUID sebelum memproses foto
-            $existing = Patroli::where('uuid', $request->id)->first();
+            // Cek UUID milik Satpam yang sedang login
+            $existing = Patroli::where('uuid', $validated['id'])
+                ->where('comid', $satpam->comid)
+                ->where('satpam_id', $satpam->id)
+                ->first();
 
             if ($existing) {
                 return response()->json([
@@ -60,17 +72,19 @@ class PatroliController extends Controller
                 ]);
             }
 
-            $lokasi = Lokasi::find($request->location_id);
+            // Pastikan lokasi merupakan milik perusahaan Satpam
+            $lokasi = Lokasi::where('id', $validated['location_id'])
+                ->where('comid', $satpam->comid)
+                ->first();
 
             if (!$lokasi) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Lokasi tidak ditemukan',
+                    'message' => 'Lokasi tidak ditemukan atau bukan milik perusahaan Anda',
                 ], 422);
             }
 
-
-
+            // Simpan foto jika tersedia
             if ($request->hasFile('photo')) {
                 $photoPath = $this->storeOptimizedPhoto(
                     $request->file('photo'),
@@ -80,29 +94,34 @@ class PatroliController extends Controller
 
             try {
                 $patroli = Patroli::create([
-                    'uuid' => $request->id,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
+                    'uuid' => $validated['id'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
                     'jam_awal' => $lokasi->jam_awal,
                     'jam_akhir' => $lokasi->jam_akhir,
-                    'location_id' => $request->location_id,
-                    'location_code' => $request->location_code,
-                    'satpam_id' => $request->satpam_id,
-                    'latitude' => $request->latitude,
-                    'longitude' => $request->longitude,
-                    'note' => $request->note,
-                    'comid' => $request->comid,
+                    'location_id' => $lokasi->id,
+                    'location_code' => $validated['location_code'],
+
+                    // Identitas dari token, bukan request Android
+                    'satpam_id' => $satpam->id,
+                    'comid' => $satpam->comid,
+
+                    'latitude' => $validated['latitude'],
+                    'longitude' => $validated['longitude'],
+                    'note' => $validated['note'] ?? null,
                     'photo_path' => $photoPath,
-                    'jam_awal_patroli' => $request->jam_awal_patroli,
-                    'jam_akhir_patroli' => $request->jam_akhir_patroli,
+                    'jam_awal_patroli' => $validated['jam_awal_patroli'] ?? null,
+                    'jam_akhir_patroli' => $validated['jam_akhir_patroli'] ?? null,
                 ]);
-            } catch (\Illuminate\Database\QueryException $e) {
-                // Jika request bersamaan dan UUID sudah masuk,
-                // ambil data yang sudah tersimpan.
-                $existing = Patroli::where('uuid', $request->id)->first();
+            } catch (QueryException $e) {
+
+                // Antisipasi request sync bersamaan
+                $existing = Patroli::where('uuid', $validated['id'])
+                    ->where('comid', $satpam->comid)
+                    ->where('satpam_id', $satpam->id)
+                    ->first();
 
                 if ($existing) {
-                    // Hapus foto hasil upload yang tidak diperlukan
                     if ($photoPath) {
                         Storage::disk('public')->delete($photoPath);
                     }
@@ -124,18 +143,17 @@ class PatroliController extends Controller
             ]);
         } catch (\Throwable $th) {
 
-            // Hapus foto jika penyimpanan database gagal
-            if (!empty($photoPath)) {
+            // Hapus foto jika proses database gagal
+            if ($photoPath) {
                 Storage::disk('public')->delete($photoPath);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync patroli gagal',
-                [
-                    'uuid' => $request->id,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync patroli gagal', [
+                'uuid' => $request->id,
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -147,14 +165,21 @@ class PatroliController extends Controller
 
 
 
+
     public function patroliKandangToServer(Request $request)
     {
-        $request->validate([
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'uuid' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'kandang_id' => 'required',
-            'satpam_id' => 'required',
+            'kandang_id' => 'required|integer',
             'std_temp' => 'nullable',
             'temperature' => 'nullable',
             'fan_amount' => 'nullable',
@@ -164,15 +189,17 @@ class PatroliController extends Controller
             'note' => 'nullable|string',
             'latitude' => 'nullable',
             'longitude' => 'nullable',
-            'comid' => 'required',
             'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
         $photoPath = null;
 
         try {
-            // Cek UUID sebelum memproses foto
-            $existing = PatroliKandang::where('uuid', $request->uuid)->first();
+            // Cek UUID milik Satpam yang sedang login
+            $existing = PatroliKandang::where('uuid', $validated['uuid'])
+                ->where('comid', $satpam->comid)
+                ->where('satpam_id', $satpam->id)
+                ->first();
 
             if ($existing) {
                 return response()->json([
@@ -180,6 +207,18 @@ class PatroliController extends Controller
                     'message' => 'Data sudah pernah tersimpan',
                     'data' => $existing,
                 ]);
+            }
+
+            // Pastikan kandang milik perusahaan Satpam
+            $kandang = Kandang::where('id', $validated['kandang_id'])
+                ->where('comid', $satpam->comid)
+                ->first();
+
+            if (!$kandang) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Kandang tidak ditemukan atau bukan milik perusahaan Anda',
+                ], 422);
             }
 
             // Proses foto
@@ -192,27 +231,35 @@ class PatroliController extends Controller
 
             try {
                 $patroli = PatroliKandang::create([
-                    'uuid' => $request->uuid,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
-                    'kandang_id' => $request->kandang_id,
-                    'satpam_id' => $request->satpam_id,
-                    'std_temp' => $request->std_temp,
-                    'temperature' => $request->temperature,
-                    'fan_amount' => $request->fan_amount,
-                    'kipas' => $request->kipas,
-                    'is_alarm_on' => $request->is_alarm_on,
-                    'is_lamp_on' => $request->is_lamp_on,
-                    'note' => $request->note,
+                    'uuid' => $validated['uuid'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
+
+                    // Gunakan kandang yang sudah diverifikasi
+                    'kandang_id' => $kandang->id,
+
+                    // Identitas dari token Sanctum
+                    'satpam_id' => $satpam->id,
+                    'comid' => $satpam->comid,
+
+                    'std_temp' => $validated['std_temp'] ?? null,
+                    'temperature' => $validated['temperature'] ?? null,
+                    'fan_amount' => $validated['fan_amount'] ?? null,
+                    'kipas' => $validated['kipas'] ?? null,
+                    'is_alarm_on' => $validated['is_alarm_on'] ?? null,
+                    'is_lamp_on' => $validated['is_lamp_on'] ?? null,
+                    'note' => $validated['note'] ?? null,
                     'foto' => $photoPath,
-                    'latitude' => $request->latitude,
-                    'longitude' => $request->longitude,
-                    'comid' => $request->comid,
+                    'latitude' => $validated['latitude'] ?? null,
+                    'longitude' => $validated['longitude'] ?? null,
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
 
-                // Tangani dua request dengan UUID yang sama
-                $existing = PatroliKandang::where('uuid', $request->uuid)->first();
+                // Antisipasi dua request dengan UUID yang sama
+                $existing = PatroliKandang::where('uuid', $validated['uuid'])
+                    ->where('comid', $satpam->comid)
+                    ->where('satpam_id', $satpam->id)
+                    ->first();
 
                 if ($existing) {
                     if ($photoPath) {
@@ -237,18 +284,17 @@ class PatroliController extends Controller
             ]);
         } catch (\Throwable $th) {
 
-            // Hapus foto jika penyimpanan database gagal
+            // Hapus foto jika proses penyimpanan gagal
             if ($photoPath) {
                 Storage::disk('public')->delete($photoPath);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync patroli kandang gagal',
-                [
-                    'uuid' => $request->uuid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync patroli kandang gagal', [
+                'uuid' => $request->uuid,
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -259,82 +305,171 @@ class PatroliController extends Controller
     }
 
 
+
+
     public function getDataKandang(Request $request)
     {
-        $request->validate([
-            'comid' => 'required',
-        ]);
+        // Ambil Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
 
-        $data = Kandang::where('comid', $request->comid)->where('is_active', 1)->get();
-        return response()->json([
-            'success' => true,
-            'data' => $data,
-        ]);
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        try {
+            // Ambil kandang aktif milik perusahaan Satpam
+            $data = Kandang::where('comid', $satpam->comid)
+                ->where('is_active', 1)
+                ->get();
+
+            return response()->json([
+                'success' => true,
+                'data' => $data,
+            ]);
+        } catch (\Throwable $th) {
+
+            Log::error('Gagal mengambil data kandang', [
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal mengambil data kandang',
+            ], 500);
+        }
     }
+
+
 
     public function getDataEkspedisi(Request $request)
     {
-        $request->validate([
-            'comid' => 'required',
-        ]);
+        $satpam = $this->apiSatpam();
 
-        $data = Ekspedisi::where('comid', $request->comid)->get();
-        return response()->json([
-            'success' => true,
-            'data' => $data,
-        ]);
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        try {
+            $data = Ekspedisi::where('comid', $satpam->comid)
+                ->get();
+
+            return response()->json([
+                'success' => true,
+                'data' => $data,
+            ]);
+        } catch (\Throwable $th) {
+            Log::error('Gagal mengambil data ekspedisi', [
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal mengambil data ekspedisi',
+            ], 500);
+        }
     }
+
+
 
 
     public function getDataJenisBox(Request $request)
     {
-        $request->validate([
-            'comid' => 'required',
-        ]);
+        $satpam = $this->apiSatpam();
 
-        $data = DocBoxOption::where('comid', $request->comid)->get();
-        return response()->json([
-            'success' => true,
-            'data' => $data,
-        ]);
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        try {
+            $data = DocBoxOption::where('comid', $satpam->comid)
+                ->get();
+
+            return response()->json([
+                'success' => true,
+                'data' => $data,
+            ]);
+        } catch (\Throwable $th) {
+            Log::error('Gagal mengambil data jenis box', [
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal mengambil data jenis box',
+            ], 500);
+        }
     }
+
+
 
     public function getDataMesin(Request $request)
     {
-        $request->validate([
-            'comid' => 'required',
-        ]);
+        $satpam = $this->apiSatpam();
 
-        $data = Mesin::where('comid', $request->comid)->get();
-        return response()->json([
-            'success' => true,
-            'data' => $data,
-        ]);
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        try {
+            $data = Mesin::where('comid', $satpam->comid)
+                ->get();
+
+            return response()->json([
+                'success' => true,
+                'data' => $data,
+            ]);
+        } catch (\Throwable $th) {
+            Log::error('Gagal mengambil data mesin', [
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal mengambil data mesin',
+            ], 500);
+        }
     }
+
 
 
     public function syncSuhuKandang(Request $request)
     {
-        $request->validate([
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'uuid' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'kandang_id' => 'required',
-            'satpam_id' => 'required',
+            'kandang_id' => 'required|integer',
             'std_temp' => 'nullable',
             'temperature' => 'nullable',
             'note' => 'nullable|string',
             'latitude' => 'nullable',
             'longitude' => 'nullable',
-            'comid' => 'required',
             'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
         $photoPath = null;
 
         try {
-            // Cek UUID sebelum memproses foto
-            $existing = KandangSuhu::where('uuid', $request->uuid)->first();
+            // Cek UUID milik Satpam yang sedang login
+            $existing = KandangSuhu::where('uuid', $validated['uuid'])
+                ->where('comid', $satpam->comid)
+                ->where('satpam_id', $satpam->id)
+                ->first();
 
             if ($existing) {
                 return response()->json([
@@ -344,17 +479,17 @@ class PatroliController extends Controller
                 ]);
             }
 
-            // Pastikan kandang tersedia sebelum upload foto
-            $hh = Kandang::find($request->kandang_id);
+            // Pastikan kandang milik perusahaan Satpam
+            $kandang = Kandang::where('id', $validated['kandang_id'])
+                ->where('comid', $satpam->comid)
+                ->first();
 
-            if (!$hh) {
+            if (!$kandang) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Kandang tidak ditemukan',
+                    'message' => 'Kandang tidak ditemukan atau bukan milik perusahaan Anda',
                 ], 422);
             }
-
-            $comid = $hh->comid;
 
             // Proses foto
             if ($request->hasFile('foto')) {
@@ -366,23 +501,29 @@ class PatroliController extends Controller
 
             try {
                 $patroli = KandangSuhu::create([
-                    'uuid' => $request->uuid,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
-                    'kandang_id' => $request->kandang_id,
-                    'satpam_id' => $request->satpam_id,
-                    'std_temp' => $request->std_temp,
-                    'temperature' => $request->temperature,
-                    'note' => $request->note,
+                    'uuid' => $validated['uuid'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
+                    'kandang_id' => $kandang->id,
+
+                    // Identitas dari token
+                    'satpam_id' => $satpam->id,
+                    'comid' => $satpam->comid,
+
+                    'std_temp' => $validated['std_temp'] ?? null,
+                    'temperature' => $validated['temperature'] ?? null,
+                    'note' => $validated['note'] ?? null,
                     'foto' => $photoPath,
-                    'latitude' => $request->latitude,
-                    'longitude' => $request->longitude,
-                    'comid' => $comid,
+                    'latitude' => $validated['latitude'] ?? null,
+                    'longitude' => $validated['longitude'] ?? null,
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
 
-                // Tangani request bersamaan dengan UUID yang sama
-                $existing = KandangSuhu::where('uuid', $request->uuid)->first();
+                // Antisipasi request sync bersamaan
+                $existing = KandangSuhu::where('uuid', $validated['uuid'])
+                    ->where('comid', $satpam->comid)
+                    ->where('satpam_id', $satpam->id)
+                    ->first();
 
                 if ($existing) {
                     if ($photoPath) {
@@ -411,13 +552,12 @@ class PatroliController extends Controller
                 Storage::disk('public')->delete($photoPath);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync suhu kandang gagal',
-                [
-                    'uuid' => $request->uuid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync suhu kandang gagal', [
+                'uuid' => $request->uuid,
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -429,27 +569,36 @@ class PatroliController extends Controller
 
 
 
+
     public function syncKipasKandang(Request $request)
     {
-        $request->validate([
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'uuid' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'kandang_id' => 'required',
-            'satpam_id' => 'required',
+            'kandang_id' => 'required|integer',
             'kipas' => 'nullable',
             'note' => 'nullable|string',
             'latitude' => 'nullable',
             'longitude' => 'nullable',
-            'comid' => 'required',
             'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
         $photoPath = null;
 
         try {
-            // Cek UUID sebelum memproses foto
-            $existing = KandangKipas::where('uuid', $request->uuid)->first();
+            // Cek UUID milik Satpam yang sedang login
+            $existing = KandangKipas::where('uuid', $validated['uuid'])
+                ->where('comid', $satpam->comid)
+                ->where('satpam_id', $satpam->id)
+                ->first();
 
             if ($existing) {
                 return response()->json([
@@ -459,6 +608,19 @@ class PatroliController extends Controller
                 ]);
             }
 
+            // Pastikan kandang milik perusahaan Satpam
+            $kandang = Kandang::where('id', $validated['kandang_id'])
+                ->where('comid', $satpam->comid)
+                ->first();
+
+            if (!$kandang) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Kandang tidak ditemukan atau bukan milik perusahaan Anda',
+                ], 422);
+            }
+
+            // Proses foto
             if ($request->hasFile('foto')) {
                 $photoPath = $this->storeOptimizedPhoto(
                     $request->file('foto'),
@@ -468,22 +630,28 @@ class PatroliController extends Controller
 
             try {
                 $patroli = KandangKipas::create([
-                    'uuid' => $request->uuid,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
-                    'kandang_id' => $request->kandang_id,
-                    'satpam_id' => $request->satpam_id,
-                    'kipas' => $request->kipas,
-                    'note' => $request->note,
+                    'uuid' => $validated['uuid'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
+                    'kandang_id' => $kandang->id,
+
+                    // Identitas dari token Sanctum
+                    'satpam_id' => $satpam->id,
+                    'comid' => $satpam->comid,
+
+                    'kipas' => $validated['kipas'] ?? null,
+                    'note' => $validated['note'] ?? null,
                     'foto' => $photoPath,
-                    'latitude' => $request->latitude,
-                    'longitude' => $request->longitude,
-                    'comid' => $request->comid,
+                    'latitude' => $validated['latitude'] ?? null,
+                    'longitude' => $validated['longitude'] ?? null,
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
 
-                // Tangani request bersamaan dengan UUID yang sama
-                $existing = KandangKipas::where('uuid', $request->uuid)->first();
+                // Antisipasi request bersamaan dengan UUID yang sama
+                $existing = KandangKipas::where('uuid', $validated['uuid'])
+                    ->where('comid', $satpam->comid)
+                    ->where('satpam_id', $satpam->id)
+                    ->first();
 
                 if ($existing) {
                     if ($photoPath) {
@@ -512,13 +680,12 @@ class PatroliController extends Controller
                 Storage::disk('public')->delete($photoPath);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync kipas kandang gagal',
-                [
-                    'uuid' => $request->uuid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync kipas kandang gagal', [
+                'uuid' => $request->uuid,
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -530,26 +697,37 @@ class PatroliController extends Controller
 
 
 
+
+
     public function syncAlarmKandang(Request $request)
     {
-        $request->validate([
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'uuid' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'kandang_id' => 'required',
-            'satpam_id' => 'required',
+            'kandang_id' => 'required|integer',
             'is_alarm_on' => 'nullable',
             'note' => 'nullable|string',
             'latitude' => 'nullable',
             'longitude' => 'nullable',
-            'comid' => 'required',
             'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
         $photoPath = null;
 
         try {
-            $existing = KandangAlarm::where('uuid', $request->uuid)->first();
+            // Cek UUID milik Satpam yang sedang login
+            $existing = KandangAlarm::where('uuid', $validated['uuid'])
+                ->where('comid', $satpam->comid)
+                ->where('satpam_id', $satpam->id)
+                ->first();
 
             if ($existing) {
                 return response()->json([
@@ -559,6 +737,19 @@ class PatroliController extends Controller
                 ]);
             }
 
+            // Pastikan kandang milik perusahaan Satpam
+            $kandang = Kandang::where('id', $validated['kandang_id'])
+                ->where('comid', $satpam->comid)
+                ->first();
+
+            if (!$kandang) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Kandang tidak ditemukan atau bukan milik perusahaan Anda',
+                ], 422);
+            }
+
+            // Proses foto
             if ($request->hasFile('foto')) {
                 $photoPath = $this->storeOptimizedPhoto(
                     $request->file('foto'),
@@ -568,21 +759,28 @@ class PatroliController extends Controller
 
             try {
                 $patroli = KandangAlarm::create([
-                    'uuid' => $request->uuid,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
-                    'kandang_id' => $request->kandang_id,
-                    'satpam_id' => $request->satpam_id,
-                    'is_alarm_on' => $request->is_alarm_on == 'true' ? 1 : 0,
-                    'note' => $request->note,
+                    'uuid' => $validated['uuid'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
+                    'kandang_id' => $kandang->id,
+
+                    // Identitas dari token Sanctum
+                    'satpam_id' => $satpam->id,
+                    'comid' => $satpam->comid,
+
+                    'is_alarm_on' => ($validated['is_alarm_on'] ?? null) == 'true' ? 1 : 0,
+                    'note' => $validated['note'] ?? null,
                     'foto' => $photoPath,
-                    'latitude' => $request->latitude,
-                    'longitude' => $request->longitude,
-                    'comid' => $request->comid,
+                    'latitude' => $validated['latitude'] ?? null,
+                    'longitude' => $validated['longitude'] ?? null,
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
 
-                $existing = KandangAlarm::where('uuid', $request->uuid)->first();
+                // Antisipasi request bersamaan dengan UUID yang sama
+                $existing = KandangAlarm::where('uuid', $validated['uuid'])
+                    ->where('comid', $satpam->comid)
+                    ->where('satpam_id', $satpam->id)
+                    ->first();
 
                 if ($existing) {
                     if ($photoPath) {
@@ -611,13 +809,12 @@ class PatroliController extends Controller
                 Storage::disk('public')->delete($photoPath);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync alarm kandang gagal',
-                [
-                    'uuid' => $request->uuid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync alarm kandang gagal', [
+                'uuid' => $request->uuid,
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -629,26 +826,36 @@ class PatroliController extends Controller
 
 
 
+
     public function syncLampuKandang(Request $request)
     {
-        $request->validate([
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        $validated = $request->validate([
             'uuid' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'kandang_id' => 'required',
-            'satpam_id' => 'required',
+            'kandang_id' => 'required|integer',
             'is_lamp_on' => 'nullable',
             'note' => 'nullable|string',
             'latitude' => 'nullable',
             'longitude' => 'nullable',
-            'comid' => 'required',
             'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
         $photoPath = null;
 
         try {
-            $existing = KandangLampu::where('uuid', $request->uuid)->first();
+            // Cek UUID milik Satpam yang sedang login
+            $existing = KandangLampu::where('uuid', $validated['uuid'])
+                ->where('comid', $satpam->comid)
+                ->where('satpam_id', $satpam->id)
+                ->first();
 
             if ($existing) {
                 return response()->json([
@@ -658,6 +865,19 @@ class PatroliController extends Controller
                 ]);
             }
 
+            // Pastikan kandang milik perusahaan Satpam
+            $kandang = Kandang::where('id', $validated['kandang_id'])
+                ->where('comid', $satpam->comid)
+                ->first();
+
+            if (!$kandang) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Kandang tidak ditemukan atau bukan milik perusahaan Anda',
+                ], 422);
+            }
+
+            // Proses foto
             if ($request->hasFile('foto')) {
                 $photoPath = $this->storeOptimizedPhoto(
                     $request->file('foto'),
@@ -667,21 +887,28 @@ class PatroliController extends Controller
 
             try {
                 $patroli = KandangLampu::create([
-                    'uuid' => $request->uuid,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
-                    'kandang_id' => $request->kandang_id,
-                    'satpam_id' => $request->satpam_id,
-                    'is_lamp_on' => $request->is_lamp_on == 'true' ? 1 : 0,
-                    'note' => $request->note,
+                    'uuid' => $validated['uuid'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
+                    'kandang_id' => $kandang->id,
+
+                    // Identitas dari token Sanctum
+                    'satpam_id' => $satpam->id,
+                    'comid' => $satpam->comid,
+
+                    'is_lamp_on' => ($validated['is_lamp_on'] ?? null) == 'true' ? 1 : 0,
+                    'note' => $validated['note'] ?? null,
                     'foto' => $photoPath,
-                    'latitude' => $request->latitude,
-                    'longitude' => $request->longitude,
-                    'comid' => $request->comid,
+                    'latitude' => $validated['latitude'] ?? null,
+                    'longitude' => $validated['longitude'] ?? null,
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
 
-                $existing = KandangLampu::where('uuid', $request->uuid)->first();
+                // Antisipasi request bersamaan dengan UUID yang sama
+                $existing = KandangLampu::where('uuid', $validated['uuid'])
+                    ->where('comid', $satpam->comid)
+                    ->where('satpam_id', $satpam->id)
+                    ->first();
 
                 if ($existing) {
                     if ($photoPath) {
@@ -710,13 +937,12 @@ class PatroliController extends Controller
                 Storage::disk('public')->delete($photoPath);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync lampu kandang gagal',
-                [
-                    'uuid' => $request->uuid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync lampu kandang gagal', [
+                'uuid' => $request->uuid,
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -730,18 +956,25 @@ class PatroliController extends Controller
 
     public function syncDocReport(Request $request)
     {
-        $request->validate([
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
+
+        // Validasi tetap seperti sebelumnya,
+        // satpam_id dan comid tidak lagi diambil dari request
+        $validated = $request->validate([
             'uuid' => 'required|uuid',
             'tanggal' => 'required|date',
             'jam' => 'required',
-            'satpam_id' => 'required',
             'jumlah' => 'required',
             'ekspedisi_id' => 'required',
             'tujuan' => 'nullable',
             'no_polisi' => 'nullable',
             'jenis' => 'required',
             'note' => 'nullable|string',
-            'comid' => 'required',
             'input_date' => 'required',
             'total_ekor' => 'nullable',
             'nama_supir' => 'nullable',
@@ -754,64 +987,69 @@ class PatroliController extends Controller
         $photoPaths = [];
 
         try {
-            // Cek UUID sebelum memproses foto
-            $existing = DocChick::where('uuid', $request->uuid)->first();
+            // Cek UUID duplikat berdasarkan Satpam yang login
+            $existing = DocChick::where('uuid', $validated['uuid'])
+                ->where('satpam_id', $satpam->id)
+                ->where('comid', $satpam->comid)
+                ->first();
 
             if ($existing) {
                 return response()->json([
                     'success' => true,
-                    'message' => 'Data sudah pernah di sync',
-                    'data' => $existing,
+                    'message' => 'Data sudah pernah disinkronkan',
                 ]);
             }
 
-            // Proses seluruh foto
+            // Upload foto
             if ($request->hasFile('foto')) {
                 foreach ($request->file('foto') as $file) {
-                    $photoPaths[] = $this->storeOptimizedPhoto(
-                        $file,
-                        'doc'
-                    );
+                    $photoPaths[] = $this->storeOptimizedPhoto($file, 'doc');
                 }
             }
 
             try {
                 $doc = DocChick::create([
-                    'uuid' => $request->uuid,
-                    'tanggal' => $request->tanggal,
-                    'jam' => $request->jam,
-                    'satpam_id' => $request->satpam_id,
-                    'jumlah' => $request->jumlah,
-                    'ekspedisi_id' => $request->ekspedisi_id,
-                    'tujuan' => $request->tujuan,
-                    'no_polisi' => $request->no_polisi,
-                    'jenis' => $request->jenis,
-                    'note' => $request->note,
-                    'comid' => $request->comid,
-                    'input_date' => $request->input_date,
-                    'total_ekor' => $request->total_ekor,
-                    'nama_supir' => $request->nama_supir,
-                    'nomor_segel' => $request->nomor_segel,
-                    'doc_box_option' => $request->doc_box_option,
+                    'uuid' => $validated['uuid'],
+                    'tanggal' => $validated['tanggal'],
+                    'jam' => $validated['jam'],
+
+                    // Identitas dari token Sanctum
+                    'satpam_id' => $satpam->id,
+
+                    'jumlah' => $validated['jumlah'],
+                    'ekspedisi_id' => $validated['ekspedisi_id'],
+                    'tujuan' => $validated['tujuan'] ?? null,
+                    'no_polisi' => $validated['no_polisi'] ?? null,
+                    'jenis' => $validated['jenis'],
+                    'note' => $validated['note'] ?? null,
+
+                    // Company ID dari token Sanctum
+                    'comid' => $satpam->comid,
+
+                    'input_date' => $validated['input_date'],
+                    'total_ekor' => $validated['total_ekor'] ?? null,
+                    'nama_supir' => $validated['nama_supir'] ?? null,
+                    'nomor_segel' => $validated['nomor_segel'] ?? null,
+                    'doc_box_option' => $validated['doc_box_option'] ?? null,
                     'foto' => json_encode($photoPaths),
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
 
-                // Tangani request bersamaan dengan UUID yang sama
-                $existing = DocChick::where('uuid', $request->uuid)->first();
+                // Jika terjadi duplikat UUID, cek kembali data
+                $existing = DocChick::where('uuid', $validated['uuid'])
+                    ->where('satpam_id', $satpam->id)
+                    ->where('comid', $satpam->comid)
+                    ->first();
 
                 if ($existing) {
-                    // Hapus foto yang diunggah oleh request duplikat
+                    // Hapus foto yang sudah terlanjur diupload
                     foreach ($photoPaths as $path) {
                         Storage::disk('public')->delete($path);
                     }
 
-                    $photoPaths = [];
-
                     return response()->json([
                         'success' => true,
-                        'message' => 'Data sudah pernah di sync',
-                        'data' => $existing,
+                        'message' => 'Data sudah pernah disinkronkan',
                     ]);
                 }
 
@@ -820,7 +1058,7 @@ class PatroliController extends Controller
 
             return response()->json([
                 'success' => true,
-                'message' => 'Data Doc tersimpan',
+                'message' => 'Data berhasil disinkronkan',
                 'data' => $doc,
             ]);
         } catch (\Throwable $th) {
@@ -830,18 +1068,16 @@ class PatroliController extends Controller
                 Storage::disk('public')->delete($path);
             }
 
-            \Illuminate\Support\Facades\Log::error(
-                'Sync DOC report gagal',
-                [
-                    'uuid' => $request->uuid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Sync Doc Report Error: ' . $th->getMessage(), [
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'uuid' => $validated['uuid'] ?? null,
+            ]);
 
             return response()->json([
                 'success' => false,
-                'message' => 'Gangguan Server / Offline Mode',
-                'error' => 'Gagal simpan data',
+                'message' => 'Gagal menyinkronkan data',
+                'error' => $th->getMessage(),
             ], 500);
         }
     }
@@ -850,12 +1086,16 @@ class PatroliController extends Controller
 
     public function jadwalPatroli(Request $request)
     {
-        $request->validate([
-            'comid' => 'required',
-        ]);
+        // Ambil identitas Satpam dari token Sanctum
+        $satpam = $this->apiSatpam();
+
+        if (!$satpam || !$satpam->comid) {
+            return $this->apiUnauthorized();
+        }
 
         try {
-            $active = JadwalPatroli::where('comid', $request->comid)
+            // Ambil jadwal aktif berdasarkan perusahaan dari token
+            $active = JadwalPatroli::where('comid', $satpam->comid)
                 ->where('is_active', 1)
                 ->first();
 
@@ -867,8 +1107,9 @@ class PatroliController extends Controller
             }
 
             $data = JadwalPatroliDetail::where('patroli_id', $active->id)
-                ->whereHas('location', function ($q) {
-                    $q->where('is_active', 1);
+                ->whereHas('location', function ($q) use ($satpam) {
+                    $q->where('is_active', 1)
+                        ->where('comid', $satpam->comid);
                 })
                 ->get();
 
@@ -878,13 +1119,11 @@ class PatroliController extends Controller
             ]);
         } catch (\Throwable $th) {
 
-            \Illuminate\Support\Facades\Log::error(
-                'Ambil jadwal patroli gagal',
-                [
-                    'comid' => $request->comid,
-                    'error' => $th->getMessage(),
-                ]
-            );
+            Log::error('Ambil jadwal patroli gagal', [
+                'satpam_id' => $satpam->id,
+                'comid' => $satpam->comid,
+                'error' => $th->getMessage(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -892,7 +1131,7 @@ class PatroliController extends Controller
             ], 500);
         }
     }
-
+    
 
     private function storeOptimizedPhoto(UploadedFile $file, string $directory): string
     {
