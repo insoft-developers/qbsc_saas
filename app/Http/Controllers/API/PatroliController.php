@@ -22,8 +22,12 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Intervention\Image\Drivers\Gd\Driver;
 use Intervention\Image\ImageManager;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Str;
+
 class PatroliController extends Controller
 {
+
     public function sendPatrolitoServer(Request $request)
     {
         $request->validate([
@@ -37,62 +41,81 @@ class PatroliController extends Controller
             'longitude' => 'required',
             'note' => 'nullable|string',
             'comid' => 'required',
-            'photo' => 'nullable|file|mimes:jpg,jpeg,png', // tidak batasi ukuran
+            'photo' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
             'jam_awal_patroli' => 'nullable',
             'jam_akhir_patroli' => 'nullable'
         ]);
 
+        $photoPath = null;
+
         try {
-            $photoPath = null;
+            // Cek UUID sebelum memproses foto
+            $existing = Patroli::where('uuid', $request->id)->first();
 
-            if ($request->hasFile('photo')) {
-                $file = $request->file('photo');
-
-                // Gunakan Intervention Image
-                $manager = new ImageManager(new Driver());
-                $image = $manager->read($file->getRealPath());
-
-                // Resize otomatis jika terlalu besar
-                if ($image->width() > 1280) {
-                    $image->scale(width: 1280);
-                }
-
-                // Tentukan folder penyimpanan
-                $folder = storage_path('app/public/patroli');
-                if (!file_exists($folder)) {
-                    mkdir($folder, 0755, true);
-                }
-
-                // Buat nama unik
-                $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $savePath = $folder . '/' . $filename;
-
-                // Simpan langsung (sekali saja)
-                $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
-
-                // Simpan path relatif ke database
-                $photoPath = 'patroli/' . $filename;
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah tersimpan',
+                    'data' => $existing,
+                ]);
             }
 
             $lokasi = Lokasi::find($request->location_id);
 
-            $patroli = Patroli::create([
-                'uuid' => $request->id,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'jam_awal' => $lokasi->jam_awal,
-                'jam_akhir' => $lokasi->jam_akhir,
-                'location_id' => $request->location_id,
-                'location_code' => $request->location_code,
-                'satpam_id' => $request->satpam_id,
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-                'note' => $request->note,
-                'comid' => $request->comid,
-                'photo_path' => $photoPath,
-                'jam_awal_patroli' => $request->jam_awal_patroli,
-                'jam_akhir_patroli' => $request->jam_akhir_patroli
-            ]);
+            if (!$lokasi) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Lokasi tidak ditemukan',
+                ], 422);
+            }
+
+
+
+            if ($request->hasFile('photo')) {
+                $photoPath = $this->storeOptimizedPhoto(
+                    $request->file('photo'),
+                    'patroli'
+                );
+            }
+
+            try {
+                $patroli = Patroli::create([
+                    'uuid' => $request->id,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'jam_awal' => $lokasi->jam_awal,
+                    'jam_akhir' => $lokasi->jam_akhir,
+                    'location_id' => $request->location_id,
+                    'location_code' => $request->location_code,
+                    'satpam_id' => $request->satpam_id,
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                    'note' => $request->note,
+                    'comid' => $request->comid,
+                    'photo_path' => $photoPath,
+                    'jam_awal_patroli' => $request->jam_awal_patroli,
+                    'jam_akhir_patroli' => $request->jam_akhir_patroli,
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
+                // Jika request bersamaan dan UUID sudah masuk,
+                // ambil data yang sudah tersimpan.
+                $existing = Patroli::where('uuid', $request->id)->first();
+
+                if ($existing) {
+                    // Hapus foto hasil upload yang tidak diperlukan
+                    if ($photoPath) {
+                        Storage::disk('public')->delete($photoPath);
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah tersimpan',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -100,13 +123,29 @@ class PatroliController extends Controller
                 'data' => $patroli,
             ]);
         } catch (\Throwable $th) {
+
+            // Hapus foto jika penyimpanan database gagal
+            if (!empty($photoPath)) {
+                Storage::disk('public')->delete($photoPath);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync patroli gagal',
+                [
+                    'uuid' => $request->id,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal simpan data',
                 'error' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
+
+
 
     public function patroliKandangToServer(Request $request)
     {
@@ -126,59 +165,70 @@ class PatroliController extends Controller
             'latitude' => 'nullable',
             'longitude' => 'nullable',
             'comid' => 'required',
-            'foto' => 'nullable|file|mimes:jpg,jpeg,png', // tidak batasi ukuran
+            'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
+        $photoPath = null;
+
         try {
-            $photoPath = null;
+            // Cek UUID sebelum memproses foto
+            $existing = PatroliKandang::where('uuid', $request->uuid)->first();
 
-            if ($request->hasFile('foto')) {
-                $file = $request->file('foto');
-
-                // Gunakan Intervention Image
-                $manager = new ImageManager(new Driver());
-                $image = $manager->read($file->getRealPath());
-
-                // Resize otomatis jika terlalu besar
-                if ($image->width() > 1280) {
-                    $image->scale(width: 1280);
-                }
-
-                // Tentukan folder penyimpanan
-                $folder = storage_path('app/public/kandang');
-                if (!file_exists($folder)) {
-                    mkdir($folder, 0755, true);
-                }
-
-                // Buat nama unik
-                $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $savePath = $folder . '/' . $filename;
-
-                // Simpan langsung (sekali saja)
-                $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
-
-                // Simpan path relatif ke database
-                $photoPath = 'kandang/' . $filename;
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah tersimpan',
+                    'data' => $existing,
+                ]);
             }
 
-            $patroli = PatroliKandang::create([
-                'uuid' => $request->uuid,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'kandang_id' => $request->kandang_id,
-                'satpam_id' => $request->satpam_id,
-                'std_temp' => $request->std_temp,
-                'temperature' => $request->temperature,
-                'fan_amount' => $request->fan_amount,
-                'kipas' => $request->kipas,
-                'is_alarm_on' => $request->is_alarm_on,
-                'is_lamp_on' => $request->is_lamp_on,
-                'note' => $request->note,
-                'foto' => $photoPath,
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-                'comid' => $request->comid,
-            ]);
+            // Proses foto
+            if ($request->hasFile('foto')) {
+                $photoPath = $this->storeOptimizedPhoto(
+                    $request->file('foto'),
+                    'kandang'
+                );
+            }
+
+            try {
+                $patroli = PatroliKandang::create([
+                    'uuid' => $request->uuid,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'kandang_id' => $request->kandang_id,
+                    'satpam_id' => $request->satpam_id,
+                    'std_temp' => $request->std_temp,
+                    'temperature' => $request->temperature,
+                    'fan_amount' => $request->fan_amount,
+                    'kipas' => $request->kipas,
+                    'is_alarm_on' => $request->is_alarm_on,
+                    'is_lamp_on' => $request->is_lamp_on,
+                    'note' => $request->note,
+                    'foto' => $photoPath,
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                    'comid' => $request->comid,
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
+
+                // Tangani dua request dengan UUID yang sama
+                $existing = PatroliKandang::where('uuid', $request->uuid)->first();
+
+                if ($existing) {
+                    if ($photoPath) {
+                        Storage::disk('public')->delete($photoPath);
+                        $photoPath = null;
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah tersimpan',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -186,13 +236,28 @@ class PatroliController extends Controller
                 'data' => $patroli,
             ]);
         } catch (\Throwable $th) {
+
+            // Hapus foto jika penyimpanan database gagal
+            if ($photoPath) {
+                Storage::disk('public')->delete($photoPath);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync patroli kandang gagal',
+                [
+                    'uuid' => $request->uuid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal simpan data',
                 'error' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
+
 
     public function getDataKandang(Request $request)
     {
@@ -247,6 +312,7 @@ class PatroliController extends Controller
         ]);
     }
 
+
     public function syncSuhuKandang(Request $request)
     {
         $request->validate([
@@ -261,58 +327,78 @@ class PatroliController extends Controller
             'latitude' => 'nullable',
             'longitude' => 'nullable',
             'comid' => 'required',
-            'foto' => 'nullable|file|mimes:jpg,jpeg,png', // tidak batasi ukuran
+            'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
+        $photoPath = null;
+
         try {
-            $photoPath = null;
+            // Cek UUID sebelum memproses foto
+            $existing = KandangSuhu::where('uuid', $request->uuid)->first();
 
-            if ($request->hasFile('foto')) {
-                $file = $request->file('foto');
-
-                // Gunakan Intervention Image
-                $manager = new ImageManager(new Driver());
-                $image = $manager->read($file->getRealPath());
-
-                // Resize otomatis jika terlalu besar
-                if ($image->width() > 1280) {
-                    $image->scale(width: 1280);
-                }
-
-                // Tentukan folder penyimpanan
-                $folder = storage_path('app/public/kandang');
-                if (!file_exists($folder)) {
-                    mkdir($folder, 0755, true);
-                }
-
-                // Buat nama unik
-                $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $savePath = $folder . '/' . $filename;
-
-                // Simpan langsung (sekali saja)
-                $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
-
-                // Simpan path relatif ke database
-                $photoPath = 'kandang/' . $filename;
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah tersimpan',
+                    'data' => $existing,
+                ]);
             }
 
+            // Pastikan kandang tersedia sebelum upload foto
             $hh = Kandang::find($request->kandang_id);
+
+            if (!$hh) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Kandang tidak ditemukan',
+                ], 422);
+            }
+
             $comid = $hh->comid;
 
-            $patroli = KandangSuhu::create([
-                'uuid' => $request->uuid,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'kandang_id' => $request->kandang_id,
-                'satpam_id' => $request->satpam_id,
-                'std_temp' => $request->std_temp,
-                'temperature' => $request->temperature,
-                'note' => $request->note,
-                'foto' => $photoPath,
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-                'comid' => $comid,
-            ]);
+            // Proses foto
+            if ($request->hasFile('foto')) {
+                $photoPath = $this->storeOptimizedPhoto(
+                    $request->file('foto'),
+                    'kandang'
+                );
+            }
+
+            try {
+                $patroli = KandangSuhu::create([
+                    'uuid' => $request->uuid,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'kandang_id' => $request->kandang_id,
+                    'satpam_id' => $request->satpam_id,
+                    'std_temp' => $request->std_temp,
+                    'temperature' => $request->temperature,
+                    'note' => $request->note,
+                    'foto' => $photoPath,
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                    'comid' => $comid,
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
+
+                // Tangani request bersamaan dengan UUID yang sama
+                $existing = KandangSuhu::where('uuid', $request->uuid)->first();
+
+                if ($existing) {
+                    if ($photoPath) {
+                        Storage::disk('public')->delete($photoPath);
+                        $photoPath = null;
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah tersimpan',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -320,13 +406,28 @@ class PatroliController extends Controller
                 'data' => $patroli,
             ]);
         } catch (\Throwable $th) {
+
+            if ($photoPath) {
+                Storage::disk('public')->delete($photoPath);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync suhu kandang gagal',
+                [
+                    'uuid' => $request->uuid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal simpan data',
                 'error' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
+
+
 
     public function syncKipasKandang(Request $request)
     {
@@ -341,54 +442,64 @@ class PatroliController extends Controller
             'latitude' => 'nullable',
             'longitude' => 'nullable',
             'comid' => 'required',
-            'foto' => 'nullable|file|mimes:jpg,jpeg,png', // tidak batasi ukuran
+            'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
+        $photoPath = null;
+
         try {
-            $photoPath = null;
+            // Cek UUID sebelum memproses foto
+            $existing = KandangKipas::where('uuid', $request->uuid)->first();
 
-            if ($request->hasFile('foto')) {
-                $file = $request->file('foto');
-
-                // Gunakan Intervention Image
-                $manager = new ImageManager(new Driver());
-                $image = $manager->read($file->getRealPath());
-
-                // Resize otomatis jika terlalu besar
-                if ($image->width() > 1280) {
-                    $image->scale(width: 1280);
-                }
-
-                // Tentukan folder penyimpanan
-                $folder = storage_path('app/public/kandang');
-                if (!file_exists($folder)) {
-                    mkdir($folder, 0755, true);
-                }
-
-                // Buat nama unik
-                $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $savePath = $folder . '/' . $filename;
-
-                // Simpan langsung (sekali saja)
-                $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
-
-                // Simpan path relatif ke database
-                $photoPath = 'kandang/' . $filename;
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah tersimpan',
+                    'data' => $existing,
+                ]);
             }
 
-            $patroli = KandangKipas::create([
-                'uuid' => $request->uuid,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'kandang_id' => $request->kandang_id,
-                'satpam_id' => $request->satpam_id,
-                'kipas' => $request->kipas,
-                'note' => $request->note,
-                'foto' => $photoPath,
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-                'comid' => $request->comid,
-            ]);
+            if ($request->hasFile('foto')) {
+                $photoPath = $this->storeOptimizedPhoto(
+                    $request->file('foto'),
+                    'kandang'
+                );
+            }
+
+            try {
+                $patroli = KandangKipas::create([
+                    'uuid' => $request->uuid,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'kandang_id' => $request->kandang_id,
+                    'satpam_id' => $request->satpam_id,
+                    'kipas' => $request->kipas,
+                    'note' => $request->note,
+                    'foto' => $photoPath,
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                    'comid' => $request->comid,
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
+
+                // Tangani request bersamaan dengan UUID yang sama
+                $existing = KandangKipas::where('uuid', $request->uuid)->first();
+
+                if ($existing) {
+                    if ($photoPath) {
+                        Storage::disk('public')->delete($photoPath);
+                        $photoPath = null;
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah tersimpan',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -396,13 +507,28 @@ class PatroliController extends Controller
                 'data' => $patroli,
             ]);
         } catch (\Throwable $th) {
+
+            if ($photoPath) {
+                Storage::disk('public')->delete($photoPath);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync kipas kandang gagal',
+                [
+                    'uuid' => $request->uuid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal simpan data',
                 'error' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
+
+
 
     public function syncAlarmKandang(Request $request)
     {
@@ -417,54 +543,62 @@ class PatroliController extends Controller
             'latitude' => 'nullable',
             'longitude' => 'nullable',
             'comid' => 'required',
-            'foto' => 'nullable|file|mimes:jpg,jpeg,png', // tidak batasi ukuran
+            'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
+        $photoPath = null;
+
         try {
-            $photoPath = null;
+            $existing = KandangAlarm::where('uuid', $request->uuid)->first();
 
-            if ($request->hasFile('foto')) {
-                $file = $request->file('foto');
-
-                // Gunakan Intervention Image
-                $manager = new ImageManager(new Driver());
-                $image = $manager->read($file->getRealPath());
-
-                // Resize otomatis jika terlalu besar
-                if ($image->width() > 1280) {
-                    $image->scale(width: 1280);
-                }
-
-                // Tentukan folder penyimpanan
-                $folder = storage_path('app/public/kandang');
-                if (!file_exists($folder)) {
-                    mkdir($folder, 0755, true);
-                }
-
-                // Buat nama unik
-                $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $savePath = $folder . '/' . $filename;
-
-                // Simpan langsung (sekali saja)
-                $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
-
-                // Simpan path relatif ke database
-                $photoPath = 'kandang/' . $filename;
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah tersimpan',
+                    'data' => $existing,
+                ]);
             }
 
-            $patroli = KandangAlarm::create([
-                'uuid' => $request->uuid,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'kandang_id' => $request->kandang_id,
-                'satpam_id' => $request->satpam_id,
-                'is_alarm_on' => $request->is_alarm_on == 'true' ? 1 : 0,
-                'note' => $request->note,
-                'foto' => $photoPath,
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-                'comid' => $request->comid,
-            ]);
+            if ($request->hasFile('foto')) {
+                $photoPath = $this->storeOptimizedPhoto(
+                    $request->file('foto'),
+                    'kandang'
+                );
+            }
+
+            try {
+                $patroli = KandangAlarm::create([
+                    'uuid' => $request->uuid,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'kandang_id' => $request->kandang_id,
+                    'satpam_id' => $request->satpam_id,
+                    'is_alarm_on' => $request->is_alarm_on == 'true' ? 1 : 0,
+                    'note' => $request->note,
+                    'foto' => $photoPath,
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                    'comid' => $request->comid,
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
+
+                $existing = KandangAlarm::where('uuid', $request->uuid)->first();
+
+                if ($existing) {
+                    if ($photoPath) {
+                        Storage::disk('public')->delete($photoPath);
+                        $photoPath = null;
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah tersimpan',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -472,13 +606,28 @@ class PatroliController extends Controller
                 'data' => $patroli,
             ]);
         } catch (\Throwable $th) {
+
+            if ($photoPath) {
+                Storage::disk('public')->delete($photoPath);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync alarm kandang gagal',
+                [
+                    'uuid' => $request->uuid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal simpan data',
                 'error' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
+
+
 
     public function syncLampuKandang(Request $request)
     {
@@ -493,54 +642,62 @@ class PatroliController extends Controller
             'latitude' => 'nullable',
             'longitude' => 'nullable',
             'comid' => 'required',
-            'foto' => 'nullable|file|mimes:jpg,jpeg,png', // tidak batasi ukuran
+            'foto' => 'nullable|file|mimes:jpg,jpeg,png|max:5120',
         ]);
 
+        $photoPath = null;
+
         try {
-            $photoPath = null;
+            $existing = KandangLampu::where('uuid', $request->uuid)->first();
 
-            if ($request->hasFile('foto')) {
-                $file = $request->file('foto');
-
-                // Gunakan Intervention Image
-                $manager = new ImageManager(new Driver());
-                $image = $manager->read($file->getRealPath());
-
-                // Resize otomatis jika terlalu besar
-                if ($image->width() > 1280) {
-                    $image->scale(width: 1280);
-                }
-
-                // Tentukan folder penyimpanan
-                $folder = storage_path('app/public/kandang');
-                if (!file_exists($folder)) {
-                    mkdir($folder, 0755, true);
-                }
-
-                // Buat nama unik
-                $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $savePath = $folder . '/' . $filename;
-
-                // Simpan langsung (sekali saja)
-                $image->save($savePath, 80); // kualitas 80% untuk kompres <1MB
-
-                // Simpan path relatif ke database
-                $photoPath = 'kandang/' . $filename;
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah tersimpan',
+                    'data' => $existing,
+                ]);
             }
 
-            $patroli = KandangLampu::create([
-                'uuid' => $request->uuid,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'kandang_id' => $request->kandang_id,
-                'satpam_id' => $request->satpam_id,
-                'is_lamp_on' => $request->is_lamp_on == 'true' ? 1 : 0,
-                'note' => $request->note,
-                'foto' => $photoPath,
-                'latitude' => $request->latitude,
-                'longitude' => $request->longitude,
-                'comid' => $request->comid,
-            ]);
+            if ($request->hasFile('foto')) {
+                $photoPath = $this->storeOptimizedPhoto(
+                    $request->file('foto'),
+                    'kandang'
+                );
+            }
+
+            try {
+                $patroli = KandangLampu::create([
+                    'uuid' => $request->uuid,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'kandang_id' => $request->kandang_id,
+                    'satpam_id' => $request->satpam_id,
+                    'is_lamp_on' => $request->is_lamp_on == 'true' ? 1 : 0,
+                    'note' => $request->note,
+                    'foto' => $photoPath,
+                    'latitude' => $request->latitude,
+                    'longitude' => $request->longitude,
+                    'comid' => $request->comid,
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
+
+                $existing = KandangLampu::where('uuid', $request->uuid)->first();
+
+                if ($existing) {
+                    if ($photoPath) {
+                        Storage::disk('public')->delete($photoPath);
+                        $photoPath = null;
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah tersimpan',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -548,13 +705,28 @@ class PatroliController extends Controller
                 'data' => $patroli,
             ]);
         } catch (\Throwable $th) {
+
+            if ($photoPath) {
+                Storage::disk('public')->delete($photoPath);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync lampu kandang gagal',
+                [
+                    'uuid' => $request->uuid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal simpan data',
                 'error' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
     }
+
+
 
     public function syncDocReport(Request $request)
     {
@@ -575,74 +747,76 @@ class PatroliController extends Controller
             'nama_supir' => 'nullable',
             'nomor_segel' => 'nullable',
             'doc_box_option' => 'nullable|string',
-            'foto.*' => 'nullable|image|mimes:jpg,jpeg,png',
+            'foto' => 'nullable|array|max:5',
+            'foto.*' => 'file|image|mimes:jpg,jpeg,png|max:5120',
         ]);
 
-
-        $doc = DocChick::where('uuid', $request->uuid)->first();
-        if($doc) {
-            return response()->json([
-                "success" => false,
-                 "message" => "Data sudah pernah di sync"   
-            ]);
-        }
+        $photoPaths = [];
 
         try {
-            
-            $photoPaths = [];
+            // Cek UUID sebelum memproses foto
+            $existing = DocChick::where('uuid', $request->uuid)->first();
 
-            // =========================
-            // MULTI FOTO + KOMPRES
-            // =========================
+            if ($existing) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Data sudah pernah di sync',
+                    'data' => $existing,
+                ]);
+            }
+
+            // Proses seluruh foto
             if ($request->hasFile('foto')) {
-                $manager = new ImageManager(new Driver());
-
                 foreach ($request->file('foto') as $file) {
-                    $image = $manager->read($file->getRealPath());
-
-                    if ($image->width() > 1280) {
-                        $image->scale(width: 1280);
-                    }
-
-                    $folder = storage_path('app/public/doc');
-                    if (!file_exists($folder)) {
-                        mkdir($folder, 0755, true);
-                    }
-
-                    $filename = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                    $savePath = $folder . '/' . $filename;
-
-                    $image->save($savePath, 80);
-
-                    $photoPaths[] = 'doc/' . $filename;
+                    $photoPaths[] = $this->storeOptimizedPhoto(
+                        $file,
+                        'doc'
+                    );
                 }
             }
 
-            // =========================
-            // SIMPAN KE DATABASE
-            // =========================
-            $doc = DocChick::create([
-                'uuid' => $request->uuid,
-                'tanggal' => $request->tanggal,
-                'jam' => $request->jam,
-                'satpam_id' => $request->satpam_id,
-                'jumlah' => $request->jumlah,
-                'ekspedisi_id' => $request->ekspedisi_id,
-                'tujuan' => $request->tujuan,
-                'no_polisi' => $request->no_polisi,
-                'jenis' => $request->jenis,
-                'note' => $request->note,
-                'comid' => $request->comid,
-                'input_date' => $request->input_date,
-                'total_ekor' => $request->total_ekor,
-                'nama_supir' => $request->nama_supir,
-                'nomor_segel' => $request->nomor_segel,
-                // 🔥 JSON DARI FLUTTER (Hive)
-                'doc_box_option' => $request->doc_box_option,
+            try {
+                $doc = DocChick::create([
+                    'uuid' => $request->uuid,
+                    'tanggal' => $request->tanggal,
+                    'jam' => $request->jam,
+                    'satpam_id' => $request->satpam_id,
+                    'jumlah' => $request->jumlah,
+                    'ekspedisi_id' => $request->ekspedisi_id,
+                    'tujuan' => $request->tujuan,
+                    'no_polisi' => $request->no_polisi,
+                    'jenis' => $request->jenis,
+                    'note' => $request->note,
+                    'comid' => $request->comid,
+                    'input_date' => $request->input_date,
+                    'total_ekor' => $request->total_ekor,
+                    'nama_supir' => $request->nama_supir,
+                    'nomor_segel' => $request->nomor_segel,
+                    'doc_box_option' => $request->doc_box_option,
+                    'foto' => json_encode($photoPaths),
+                ]);
+            } catch (\Illuminate\Database\QueryException $e) {
 
-                // 🔥 MULTI FOTO (JSON)
-                'foto' => json_encode($photoPaths),
-            ]);
+                // Tangani request bersamaan dengan UUID yang sama
+                $existing = DocChick::where('uuid', $request->uuid)->first();
+
+                if ($existing) {
+                    // Hapus foto yang diunggah oleh request duplikat
+                    foreach ($photoPaths as $path) {
+                        Storage::disk('public')->delete($path);
+                    }
+
+                    $photoPaths = [];
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Data sudah pernah di sync',
+                        'data' => $existing,
+                    ]);
+                }
+
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,
@@ -650,14 +824,29 @@ class PatroliController extends Controller
                 'data' => $doc,
             ]);
         } catch (\Throwable $th) {
+
+            // Bersihkan foto jika penyimpanan gagal
+            foreach ($photoPaths as $path) {
+                Storage::disk('public')->delete($path);
+            }
+
+            \Illuminate\Support\Facades\Log::error(
+                'Sync DOC report gagal',
+                [
+                    'uuid' => $request->uuid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gangguan Server / Offline Mode',
-                'error' => $th->getMessage(),
+                'error' => 'Gagal simpan data',
             ], 500);
         }
-        
     }
+
+
 
     public function jadwalPatroli(Request $request)
     {
@@ -666,29 +855,66 @@ class PatroliController extends Controller
         ]);
 
         try {
-            $active = JadwalPatroli::where('comid', $request->comid)->where('is_active', 1)->first();
-            if ($active) {
+            $active = JadwalPatroli::where('comid', $request->comid)
+                ->where('is_active', 1)
+                ->first();
 
-                $data = JadwalPatroliDetail::where('patroli_id', $active->id)
-                ->whereHas('location', function ($q) {
-                    $q->where('is_active', 1);
-                })
-                ->get();
-                return response()->json([
-                    'success' => true,
-                    'data' => $data,
-                ]);
-            } else {
+            if (!$active) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Tidak ada jadwal patroli aktif',
                 ]);
             }
+
+            $data = JadwalPatroliDetail::where('patroli_id', $active->id)
+                ->whereHas('location', function ($q) {
+                    $q->where('is_active', 1);
+                })
+                ->get();
+
+            return response()->json([
+                'success' => true,
+                'data' => $data,
+            ]);
         } catch (\Throwable $th) {
+
+            \Illuminate\Support\Facades\Log::error(
+                'Ambil jadwal patroli gagal',
+                [
+                    'comid' => $request->comid,
+                    'error' => $th->getMessage(),
+                ]
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gangguan Server/Offline Mode',
-            ]);
+            ], 500);
         }
+    }
+
+
+    private function storeOptimizedPhoto(UploadedFile $file, string $directory): string
+    {
+        $manager = new ImageManager(new Driver());
+
+        // Baca gambar
+        $image = $manager->read($file->getRealPath());
+
+        // Maksimal 1280 x 1280, tanpa memperbesar gambar kecil
+        $image->scaleDown(width: 1280, height: 1280);
+
+        // Siapkan folder penyimpanan
+        Storage::disk('public')->makeDirectory($directory);
+
+        // Nama file unik
+        $filename = Str::uuid()->toString() . '.jpg';
+        $path = $directory . '/' . $filename;
+
+        // Simpan sebagai JPG kualitas 80
+        $image->toJpeg(quality: 80)
+            ->save(storage_path('app/public/' . $path));
+
+        return $path;
     }
 }
